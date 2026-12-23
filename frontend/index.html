@@ -26,16 +26,17 @@
       id="hljs-theme-light"
       disabled
     />
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+    <!-- Vendored (offline-capable) copies of highlight.js 11.9.0, marked 12.0.2 and
+         DOMPurify 3.0.11, verified against the cdnjs-published SRI hashes. -->
+    <script src="vendor/highlight.min.js" integrity="sha512-D9gUyxqja7hBtkWpPWGt9wfbfaMGVt9gnyCvYa+jojwwPHLCzUm5i8rpk7vD7wNee9bA35eYIjobYPaQuKS1MQ=="></script>
     <!-- Robust Markdown rendering + sanitization -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.0.11/purify.min.js"></script>
+    <script src="vendor/marked.min.js" integrity="sha512-xeUh+KxNyTufZOje++oQHstlMQ8/rpyzPuM+gjMFYK3z5ILJGE7l2NvYL+XfliKURMpBIKKp1XoPN/qswlSMFA=="></script>
+    <script src="vendor/purify.min.js" integrity="sha512-ce0fmuEgWrpnIXWKQrSgJ5FsBsr/hnOsxdWvk5lu1GThckasLwc+TAFERLNIwWnWqBoWV4GPDJiz2PSPntinVA=="></script>
     <link rel="stylesheet" href="css/main.css" />
     <link
       rel="icon"
       href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🐙</text></svg>"
     />
-    <script src="https://accounts.google.com/gsi/client" async defer></script>
   </head>
   <body>
     <!-- Toast Container -->
@@ -82,31 +83,6 @@
           <!-- Conversations populated by JS -->
         </div>
         <div class="sidebar-footer">
-          <!-- Google Sign-In -->
-          <div id="google-signin-area" class="google-signin-area">
-            <button id="google-signin-btn" class="btn btn-google">
-              <svg width="18" height="18" viewBox="0 0 24 24">
-                <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92a5.06 5.06 0 01-2.2 3.32v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.1z" fill="#4285F4"/>
-                <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/>
-                <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05"/>
-                <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/>
-              </svg>
-              Sign in with Google
-            </button>
-          </div>
-          <!-- Signed-in user display -->
-          <div id="google-user-area" class="google-user-area hidden">
-            <img id="google-user-avatar" class="google-avatar" src="" alt="">
-            <div class="google-user-info">
-              <span id="google-user-name" class="google-user-name"></span>
-              <span class="google-user-badge">Gemini Connected</span>
-            </div>
-            <button id="google-signout-btn" class="btn btn-icon" title="Sign out">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>
-              </svg>
-            </button>
-          </div>
           <!-- Theme Toggle -->
           <button id="theme-toggle-btn" class="btn btn-ghost sidebar-footer-btn" title="Toggle Theme">
             <span id="theme-icon">🌙</span>
@@ -232,6 +208,7 @@
                   <option value="gemini">Gemini</option>
                   <option value="ollama">Ollama (local)</option>
                   <option value="local">Local (OpenAI-compat)</option>
+                  <option value="lapakvip">LapakVIP Router</option>
                 </select>
                 <select id="header-model" class="header-select" aria-label="Model"></select>
                 <button id="refresh-models" class="btn btn-icon" title="Refresh local models">
@@ -324,6 +301,21 @@
             <div class="activity-empty">Tool activity will appear here.</div>
           </div>
         </div>
+        <div class="activity-section">
+          <h4 class="activity-subtitle">📊 Last Turn</h4>
+          <div id="activity-summary" class="turn-summary">
+            <div class="activity-empty">No finished turn yet.</div>
+          </div>
+        </div>
+        <div class="activity-section">
+          <h4 class="activity-subtitle">
+            📜 Audit Log
+            <button id="audit-refresh" class="btn-link" type="button">Refresh</button>
+          </h4>
+          <div id="activity-audit" class="audit-list">
+            <div class="activity-empty">Every tool decision is recorded here.</div>
+          </div>
+        </div>
       </aside>
 
       <!-- Settings Modal -->
@@ -386,6 +378,13 @@
                     <span class="provider-desc">LM Studio / llama.cpp / vLLM</span>
                   </div>
                 </label>
+                <label class="provider-card">
+                  <input type="radio" name="provider" value="lapakvip" />
+                  <div class="provider-card-inner">
+                    <span class="provider-name">LapakVIP</span>
+                    <span class="provider-desc">Router: Claude, GPT, Gemini, DeepSeek</span>
+                  </div>
+                </label>
               </div>
             </div>
 
@@ -398,6 +397,17 @@
                 <option value="native">Native function-calling only</option>
                 <option value="emulated">Emulated (prompt-based) always</option>
                 <option value="off">Off (no tools)</option>
+              </select>
+            </div>
+
+            <!-- Approval policy (human-in-the-loop) -->
+            <div class="settings-section">
+              <h3 class="settings-label">Action Approval</h3>
+              <p class="settings-info">Which tool actions wait for your explicit <strong>Approve</strong> before running. Enforced by the backend; without an open chat window such actions are denied.</p>
+              <select id="approval-policy-select" class="input-select">
+                <option value="sensitive">Ask for shell, code and file deletion (recommended)</option>
+                <option value="destructive">Ask only for destructive actions (file deletion)</option>
+                <option value="off">Never ask (not recommended)</option>
               </select>
             </div>
 
@@ -464,6 +474,23 @@
                   </button>
                 </div>
               </div>
+              <div class="api-key-group">
+                <label>LapakVIP API Key</label>
+                <div class="api-key-input-wrapper">
+                  <input
+                    type="password"
+                    id="lapakvip-key"
+                    class="input-text"
+                    placeholder="lv-..."
+                  />
+                  <button
+                    class="btn btn-sm btn-save-key"
+                    data-provider="lapakvip"
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
             </div>
 
             <!-- Local & Runtime Endpoints -->
@@ -498,21 +525,12 @@
                   <button class="btn btn-sm btn-save-key" data-config-key="local_openai_model" data-config-input="local-model">Save</button>
                 </div>
               </div>
-            </div>
-
-            <!-- Google OAuth -->
-            <div class="settings-section">
-              <h3 class="settings-label">Google Sign-In (for Gemini)</h3>
-              <p class="settings-info">Sign in with Google to use Gemini models without an API key. Requires a Google Cloud OAuth Client ID.</p>
               <div class="api-key-group">
-                <label>OAuth Client ID</label>
+                <label>LapakVIP Base URL</label>
                 <div class="api-key-input-wrapper">
-                  <input type="text" id="google-client-id" class="input-text" placeholder="your-client-id.apps.googleusercontent.com">
-                  <button id="save-client-id" class="btn btn-sm btn-save-key">Save</button>
+                  <input type="text" id="lapakvip-base-url" class="input-text" placeholder="https://router.lapakvip.com/api/v1" />
+                  <button class="btn btn-sm btn-save-key" data-config-key="lapakvip_base_url" data-config-input="lapakvip-base-url">Save</button>
                 </div>
-              </div>
-              <div id="google-auth-status" class="google-auth-status">
-                <span id="auth-status-text">Not signed in</span>
               </div>
             </div>
 
@@ -567,7 +585,32 @@
                   ><input type="checkbox" id="tool-delegate" checked /> 🤝 Sub-agent
                   Delegation</label
                 >
+                <label class="tool-toggle"
+                  ><input type="checkbox" id="tool-mcp" checked /> 🔌 MCP Server
+                  Tools</label
+                >
               </div>
+            </div>
+
+            <!-- MCP servers (configured in data/config.json only) -->
+            <div class="settings-section">
+              <h3 class="settings-label">MCP Servers</h3>
+              <p class="settings-hint">
+                External tool servers are added in <code>data/config.json</code> →
+                <code>mcp_servers</code> (never from this page). Their tools always ask for approval.
+              </p>
+              <div id="mcp-status" class="mcp-status"></div>
+            </div>
+
+            <!-- Long-term memory inspector -->
+            <div class="settings-section">
+              <h3 class="settings-label">Long-term Memory</h3>
+              <p class="settings-hint">
+                Messages remembered for recall in other conversations. Delete anything that should not resurface.
+              </p>
+              <button id="memory-load" class="btn-secondary" type="button">Show memories</button>
+              <div id="memory-list" class="memory-list"></div>
+              <button id="memory-more" class="btn-secondary hidden" type="button">Load more</button>
             </div>
 
             <!-- Temperature -->
