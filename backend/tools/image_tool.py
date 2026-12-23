@@ -34,6 +34,10 @@ class ImageTool(BaseTool):
         "required": ["prompt"],
     }
 
+    def risk(self, arguments: dict) -> str:
+        # Spends money on a paid external API but changes nothing local.
+        return "reversible"
+
     async def execute(
         self,
         prompt: str,
@@ -46,12 +50,18 @@ class ImageTool(BaseTool):
             from config import get_config
 
             config = get_config()
-            api_key = config.get("api_keys", {}).get("openai", "")
+            api_key = (config.get("api_keys", {}).get("openai", "") or "").strip()
 
             if not api_key:
                 return {
                     "status": "error",
-                    "error": "OpenAI API key required for image generation. Set it in Settings.",
+                    "error": "Image generation requires a genuine OpenAI API key. Set it in Settings > OpenAI or OPENAI_API_KEY, then restart if changing the environment.",
+                }
+
+            if api_key.startswith("lv-"):
+                return {
+                    "status": "error",
+                    "error": "Image generation requires OpenAI, but OPENAI_API_KEY contains a LapakVIP key. Put that key in LAPAKVIP_API_KEY / Settings > LapakVIP and configure a genuine OpenAI key separately. Check the launching shell environment, which overrides .env. LapakVIP image generation is not supported.",
                 }
 
             # Validate parameters
@@ -62,7 +72,7 @@ class ImageTool(BaseTool):
             if quality not in ("standard", "hd"):
                 quality = "standard"
 
-            client = AsyncOpenAI(api_key=api_key)
+            client = AsyncOpenAI(api_key=api_key, base_url="https://api.openai.com/v1")
 
             response = await client.images.generate(
                 model="dall-e-3",

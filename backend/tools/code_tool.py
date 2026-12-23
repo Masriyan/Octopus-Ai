@@ -1,35 +1,64 @@
 """
 Octopus AI — Code Tentacle 💻
-Execute Python code in a sandboxed environment with strict resource limits.
+Execute Python code in a throwaway directory with strict resource limits.
+
+Isolation actually provided (see tools/_proc.py): minimal environment (no
+server secrets), own process group killed on timeout/cancel, rlimits on
+POSIX, and network isolation via `unshare -r -n` only where the host supports
+unprivileged user namespaces. There is NO filesystem isolation: code can read
+whatever the OS user can, which is why execution requires user approval.
 """
-import asyncio
+import os
+import shutil
 import sys
 import tempfile
-import os
-import resource
+
+try:
+    import resource  # POSIX only
+except ImportError:  # pragma: no cover - Windows
+    resource = None
+
 from tools import BaseTool
+from tools._proc import (isolation_status, run_limited, safe_env, sandbox_argv,
+                         sandbox_kind, systemd_scope_available, with_group_limits)
+
+# 256MB proved too small for some CPython builds (e.g. uv standalone 3.13/3.14
+# abort with MemoryError during interpreter start-up), making the tool fail
+# for every input. 512MB starts reliably while still bounding runaway code.
+MEMORY_LIMIT_MB = 512
 
 
-def set_resource_limits():
-    """Set strict limits on the subprocess to prevent fork bombs and memory leaks."""
+def set_resource_limits(nproc: bool = True, address_space: bool = True):
+    """Set strict limits on the subprocess to prevent fork bombs and memory leaks.
+
+    RLIMIT_NPROC counts *all* processes of the OS user; under bubblewrap it would
+    stop the sandbox itself from starting, so there the cgroup TasksMax set by
+    ``with_group_limits`` does that job instead."""
+    if resource is None:
+        return
     try:
-        # Limit memory to ~256MB
         mb = 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (256 * mb, 256 * mb))
-        # Limit CPU time to 10 seconds
+        if address_space:
+            # Fallback only: RLIMIT_AS caps *virtual* memory, which breaks
+            # threaded libraries (OpenBLAS/numpy). The cgroup MemoryMax used when
+            # available caps real memory of the whole process tree instead.
+            resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT_MB * mb, MEMORY_LIMIT_MB * mb))
         resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
-        # Prevent creating core dumps
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        # Limit number of processes (prevent fork bombs)
-        resource.setrlimit(resource.RLIMIT_NPROC, (10, 10))
-    except (ValueError, OSError) as e:
+        if nproc:
+            # Per-user process cap (prevents fork bombs from the snippet)
+            resource.setrlimit(resource.RLIMIT_NPROC, (10, 10))
+    except (ValueError, OSError):
         # Some OSes (like certain macOS versions) might not support all limits
         pass
 
 
 class CodeTool(BaseTool):
     name = "code_execute"
-    description = "Execute Python code and return the output. Code runs in a strict resource-limited subprocess."
+    description = (
+        "Execute Python code and return the output. Runs in a throwaway directory with a "
+        "minimal environment, CPU/memory limits and a timeout (max 30s). Requires user approval."
+    )
     parameters = {
         "type": "object",
         "properties": {
@@ -45,72 +74,34 @@ class CodeTool(BaseTool):
         "required": ["code"]
     }
 
+    def risk(self, arguments: dict) -> str:
+        return "sensitive"
+
     async def execute(self, code: str, timeout: int = 10, **kwargs) -> dict:
-        timeout = min(max(timeout, 1), 30) # Clamp timeout between 1s and 30s
-        tmp_path = None
-        
+        timeout = min(max(int(timeout), 1), 30)
+        workspace_dir = tempfile.mkdtemp(prefix="octopus_code_")
         try:
-            # Create an isolated workspace directory inside /tmp
-            workspace_dir = tempfile.mkdtemp(prefix="octopus_code_")
-            
-            with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".py", delete=False, dir=workspace_dir
-            ) as f:
+            script = os.path.join(workspace_dir, "snippet.py")
+            with open(script, "w", encoding="utf-8") as f:
                 f.write(code)
-                tmp_path = f.name
-
-            import shutil
-            cmd = [sys.executable, tmp_path]
-            if shutil.which("unshare"):
-                cmd = ["unshare", "-r", "-n", sys.executable, tmp_path]
-
-            # Run with preexec_fn to set limits BEFORE the code executes
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=workspace_dir,
-                preexec_fn=set_resource_limits
+            argv, env = with_group_limits(
+                sandbox_argv([sys.executable, "-I", script], cwd=workspace_dir,
+                             writable=[workspace_dir]),
+                safe_env(workspace_dir), tasks_max=32, memory_mb=MEMORY_LIMIT_MB)
+            nproc = sandbox_kind() != "bubblewrap"
+            cgroup = systemd_scope_available()
+            result = await run_limited(
+                argv, cwd=workspace_dir, env=env, timeout=timeout,
+                preexec=lambda: set_resource_limits(nproc, address_space=not cgroup),
             )
-
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    process.communicate(), timeout=timeout
-                )
-            except asyncio.TimeoutError:
-                try:
-                    process.kill()
-                except:
-                    pass
-                return {
-                    "status": "timeout",
-                    "error": f"Code execution timed out after {timeout}s",
-                    "stdout": "",
-                    "stderr": ""
-                }
-
-            stdout_str = stdout.decode("utf-8", errors="replace")[:10000]
-            stderr_str = stderr.decode("utf-8", errors="replace")[:5000]
-            
-            # Check if terminated by signal (like SIGKILL from CPU limit)
-            if process.returncode is not None and process.returncode < 0:
-                stderr_str += f"\nProcess terminated by signal {-process.returncode} (Resource limit exceeded or Killed)"
-
-            return {
-                "status": "success" if process.returncode == 0 else "error",
-                "stdout": stdout_str,
-                "stderr": stderr_str,
-                "exit_code": process.returncode
-            }
-
+            code_rc = result.get("exit_code")
+            if isinstance(code_rc, int) and code_rc < 0 and result["status"] != "timeout":
+                result["stderr"] += (f"\nProcess terminated by signal {-code_rc} "
+                                     "(resource limit exceeded or killed)")
+            result["isolation"] = isolation_status()
+            return result
         except Exception as e:
             return {"status": "error", "error": str(e), "stdout": "", "stderr": ""}
         finally:
-            # Cleanup the workspace
-            try:
-                if tmp_path and os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-                if workspace_dir and os.path.exists(workspace_dir):
-                    os.rmdir(workspace_dir)
-            except:
-                pass
+            # rmtree, not rmdir: snippets routinely create files in their cwd.
+            shutil.rmtree(workspace_dir, ignore_errors=True)

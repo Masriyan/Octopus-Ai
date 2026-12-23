@@ -32,9 +32,10 @@ class BaseLLMProvider:
 | :-- | :-- | :-- | :-- | :-- |
 | `openai` | `OpenAIProvider` | API key | ✅ | GPT-4o family |
 | `anthropic` | `AnthropicProvider` | API key | ✅ | Claude (Sonnet/Haiku/Opus) |
-| `gemini` | `GeminiProvider` | API key **or** Google OAuth | ✅ | Gemini 3 / 2.5 |
+| `gemini` | `GeminiProvider` | API key | ✅ | Gemini 3 / 2.5 |
 | `ollama` | `OllamaProvider` | none (local) | ✅ | native tool calling via `/api/chat` |
 | `local` | `LocalOpenAIProvider` | optional | ✅ | any OpenAI-compatible server (`base_url`) |
+| `lapakvip` | `LapakVIPProvider` | API key (`lv-…`) | ✅ *(varies by upstream model)* | router fronting many upstream models |
 
 ### OpenAI
 Set `OPENAI_API_KEY` (or in Settings). Models: `gpt-4o-mini`, `gpt-4o`, `gpt-4-turbo`. Also used internally by the **Image** tentacle (DALL·E).
@@ -43,9 +44,7 @@ Set `OPENAI_API_KEY` (or in Settings). Models: `gpt-4o-mini`, `gpt-4o`, `gpt-4-t
 Set `ANTHROPIC_API_KEY`. The provider rebuilds `tool_use`/`tool_result` blocks, **merges consecutive same-role turns** (Anthropic requires strict alternation), and accumulates all system messages into one.
 
 ### Google Gemini
-Two ways in:
-1. **API key** — `GEMINI_API_KEY`.
-2. **Google Sign-In** — set a Google OAuth **Client ID** in Settings, click *Sign in with Google*. The access token is held in memory only (never written to disk) and auto-selects Gemini.
+Set `GEMINI_API_KEY` (or in Settings).
 
 The provider maps tool results to `function_response` using the **stored function name** (so multi-tool turns stay correct).
 
@@ -64,6 +63,23 @@ For **LM Studio**, **llama.cpp** (`server`), **vLLM**, **text-generation-webui**
 1. Start the server, e.g. LM Studio → "Local Server" on `http://localhost:1234/v1`.
 2. Settings → **Local Runtimes**: set base URL, optional API key, and model name.
 3. Select the **Local** provider. Models are listed via `/v1/models` (⟳ to refresh).
+
+### LapakVIP Router
+An **OpenAI-compatible aggregator**: one `lv-…` key reaches many upstream models
+(Anthropic, OpenAI, Google, DeepSeek, Zhipu, xAI, Moonshot, MiniMax, Alibaba, …).
+Model ids are namespaced, e.g. `lv/claude-sonnet-4.5`.
+
+1. Get a key from the LapakVIP dashboard.
+2. Settings → **API Keys** → *LapakVIP API Key* → **Save**.
+3. Select the **LapakVIP** provider. Models are listed live via `/v1/models` (⟳ to refresh); a static shortlist is shown until a key is set.
+
+Only the OpenAI-compatible surface is used, so `LapakVIPProvider` subclasses
+`OpenAIProvider` and native tool calling works for upstream models that support it.
+
+- Base URL defaults to `https://router.lapakvip.com/api/v1` (`LAPAKVIP_BASE_URL` to override for a proxy).
+- **Tool support varies per upstream model.** If a model ignores tools, set `tool_mode: emulated`.
+- The router bills **credits per token**, and costs differ sharply between models — `lv/deepseek-3.2` is far cheaper than `lv/claude-opus-5`. A drained balance returns **429**; a bad model id returns **400**. Current pricing lives in the LapakVIP docs, not here.
+- Prompts and tool output leave your machine. For sensitive work prefer Ollama or Local.
 
 ---
 
@@ -93,6 +109,12 @@ Details and the loop internals: **[Agent Engine](agent-engine.md#emulated-tool-c
 
 ---
 
+## Errors and retries
+
+Transient provider failures — HTTP 408/409/425/429/5xx/529, connection errors and timeouts — are retried by the agent up to `provider_max_retries` times (default 2) with exponential backoff, honouring a `Retry-After` header of up to 30 s. A retry only happens **before** the model streamed any text, and each one shows a "retrying" toast. The OpenAI and Anthropic SDK clients are created with `max_retries=0` so failures are not silently multiplied. Authentication errors, bad model ids (400/401/403/404) and a drained LapakVIP balance after the retries are reported immediately.
+
+---
+
 ## Choosing a setup
 
 | You want… | Use |
@@ -101,7 +123,7 @@ Details and the loop internals: **[Agent Engine](agent-engine.md#emulated-tool-c
 | Free & private, good tooling | **Ollama** with a tool-capable model + `tool_mode: auto` |
 | A specific local server / GPU stack | **Local** (LM Studio / vLLM) via `base_url` |
 | A tiny model that can't do native tools | any provider + `tool_mode: emulated` |
-| No API key but have a Google account | **Gemini via Google Sign-In** |
+| Many models behind one key | **LapakVIP** (`lv/…` ids, billed in credits) |
 
 ---
 

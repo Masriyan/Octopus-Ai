@@ -52,11 +52,24 @@ pip install -r backend/requirements.txt
 # Copy environment config
 cp .env.example .env
 
-# Start the development servers
+# Start the backend (it also serves the UI)
 ./start.sh
 ```
 
-The backend runs on `http://localhost:8000` and the frontend on `http://localhost:5500`.
+Open the link `start.sh` prints (`http://127.0.0.1:8000/#token=…`). API calls from
+scripts need the `X-Octopus-Token` header with the contents of `data/.session_token`.
+
+### Running the tests
+
+```bash
+cd backend
+../venv/bin/python -m pytest -q                       # offline backend suite
+node --test tests/frontend_regressions.cjs            # frontend logic (Node ≥ 18)
+../venv/bin/python tests/frontend_browser.py          # real Chrome smoke test
+```
+
+The suite never touches your real `data/` directory (it fails if a test does) and
+needs no API keys. Network tests are opt-in and skipped by default.
 
 ---
 
@@ -95,10 +108,11 @@ Documentation improvements are always welcome! Fix typos, clarify instructions, 
 ## 🔀 Pull Request Process
 
 1. **Update documentation** if your changes affect the public API or usage
-2. **Test your changes** locally — make sure both backend and frontend still work
-3. **Write a clear PR description** explaining what and why
-4. **Reference related issues** using `Fixes #123` or `Closes #123`
-5. **Wait for review** — a maintainer will review and provide feedback
+2. **Test your changes** locally — run the test commands above and add a regression test for every bug fix
+3. **Never commit secrets or runtime data** — `.env`, `data/` (config, conversations, logs, token) and `__pycache__/` are git-ignored; keep it that way
+4. **Write a clear PR description** explaining what and why
+5. **Reference related issues** using `Fixes #123` or `Closes #123`
+6. **Wait for review** — a maintainer will review and provide feedback
 
 ---
 
@@ -114,7 +128,9 @@ Documentation improvements are always welcome! Fix typos, clarify instructions, 
 
 ### JavaScript (Frontend)
 
-- Use **vanilla JS** (no frameworks)
+- Use **vanilla JS** (no frameworks, no build step)
+- Render model/tool/server data with `textContent` or sanitized Markdown — never raw `innerHTML`
+- Call the API through `apiFetch()` so the session token is attached
 - Keep functions small and descriptive
 - Use `const`/`let` — never `var`
 - Comment non-obvious logic
@@ -150,6 +166,11 @@ Tools are **class-based** — subclass `BaseTool` and implement `async def execu
            "required": ["param1"],
        }
 
+       def risk(self, arguments: dict) -> str:
+           # "read" | "reversible" | "sensitive" | "destructive" — sensitive and
+           # destructive calls wait for the user's approval (approval_policy)
+           return "read"
+
        async def execute(self, param1: str, param2: int = 10, **kwargs) -> dict:
            try:
                result = do_something(param1, param2)
@@ -159,13 +180,19 @@ Tools are **class-based** — subclass `BaseTool` and implement `async def execu
    ```
 
 2. Register it in `backend/tools/__init__.py` — import the class inside
-   `register_all_tools()` and add it to the registration list.
+   `register_all_tools()`, add it to the registration list, and add a new
+   category to `TOOL_CATEGORIES`.
 
 3. Add a permission default in `config.py` (`tools_enabled`) and a toggle in
    `frontend/index.html` under **Tentacle Permissions** with id `tool-<category>`.
 
-4. Add an icon in `frontend/js/app.js` — both the inline `toolIcons` map (chat
-   tool cards) and the `TOOL_ICONS` map (Agent Activity timeline).
+4. Add an icon to the `TOOL_ICONS` map in `frontend/js/app.js`.
+
+5. If it runs subprocesses, use the helpers in `tools/_proc.py`
+   (`sandbox_argv`, `with_group_limits`, `safe_env`) instead of plain `subprocess`.
+
+Arguments are validated against `parameters` before `execute` runs, and every
+call is written to the audit log by the registry — tools don't need to do either.
 
 ---
 

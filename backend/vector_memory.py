@@ -110,16 +110,27 @@ class VectorMemory:
         except Exception as e:
             logger.error(f"Failed to vectorize message: {e}")
 
-    def search_conversations(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
-        """Search past conversations for semantic matches."""
+    def search_conversations(self, query: str, limit: int = 5,
+                             exclude_conv_id: str | None = None) -> List[Dict[str, Any]]:
+        """Search past conversations for semantic matches.
+
+        ``exclude_conv_id`` drops hits from that conversation (normally the
+        active one, whose messages are already in the context window)."""
         if not self.enabled:
             return []
-            
+
         try:
             vector = self._embed(query)
+            query_filter = None
+            if exclude_conv_id:
+                from qdrant_client.models import FieldCondition, Filter, MatchValue
+                query_filter = Filter(must_not=[
+                    FieldCondition(key="conv_id", match=MatchValue(value=exclude_conv_id))
+                ])
             results = self.client.query_points(
                 collection_name="conversations",
                 query=vector,
+                query_filter=query_filter,
                 limit=limit
             ).points
             
@@ -135,6 +146,50 @@ class VectorMemory:
             logger.error(f"Vector search failed: {e}")
             return []
             
+    def delete_conversation(self, conv_id: str):
+        """Remove every vector belonging to a conversation."""
+        if not self.enabled:
+            return
+        from qdrant_client.models import FieldCondition, Filter, FilterSelector, MatchValue
+        self.client.delete(
+            collection_name="conversations",
+            points_selector=FilterSelector(filter=Filter(must=[
+                FieldCondition(key="conv_id", match=MatchValue(value=conv_id))
+            ])),
+        )
+
+    # ─── Memory inspector ──────────────────────────────────────────────
+    def list_memories(self, limit: int = 50, offset=None) -> dict:
+        """One page of stored conversation memories (no vectors)."""
+        if not self.enabled:
+            return {"enabled": False, "total": 0, "items": [], "next_offset": None}
+        limit = max(1, min(int(limit), 200))
+        points, next_offset = self.client.scroll(
+            collection_name="conversations", limit=limit, offset=offset,
+            with_payload=True, with_vectors=False,
+        )
+        total = self.client.count(collection_name="conversations", exact=True).count
+        items = []
+        for p in points:
+            payload = p.payload or {}
+            content = str(payload.get("content", ""))
+            items.append({
+                "id": str(p.id),
+                "conv_id": payload.get("conv_id"),
+                "role": payload.get("role"),
+                "timestamp": payload.get("timestamp"),
+                "content": content[:500] + ("…" if len(content) > 500 else ""),
+            })
+        return {"enabled": True, "total": total, "items": items,
+                "next_offset": str(next_offset) if next_offset is not None else None}
+
+    def delete_memory(self, point_id: str) -> None:
+        if not self.enabled:
+            return
+        from qdrant_client.models import PointIdsList
+        self.client.delete(collection_name="conversations",
+                           points_selector=PointIdsList(points=[point_id]))
+
     def store_preference(self, key: str, value: str):
         """Store a long-term user preference."""
         if not self.enabled:

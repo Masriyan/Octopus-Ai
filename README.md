@@ -16,8 +16,6 @@
 
 ---
 
-## Gemini berkata
-
 ### 🐙 Meet Octopus AI: Because Two Hands Just Aren't Enough
 
 Let's be honest: being a human is exhausting. You only have two arms, one brain, and a desperate, daily need for caffeine. How are you supposed to handle a never-ending to-do list with hardware like that?
@@ -80,12 +78,24 @@ graph TB
         Image[🎨 Image Gen]
         Plan[🗺️ Plan]
         Delegate[🤝 Delegate]
+        MCP[🔌 MCP servers]
     end
 
-    UI -- WebSocket --> Agent
-    Settings -- REST API --> Config
+    subgraph Guard["🛡️ Guardrails"]
+        Token[Session token + localhost checks]
+        Approval[Approval gate]
+        Sandbox[bubblewrap sandbox + cgroup limits]
+        Audit[Audit log]
+    end
+
+    UI -- "WebSocket (token)" --> Token
+    Settings -- "REST API (token)" --> Token
+    Token --> Agent
+    Token --> Config
     Agent --> LLM
-    Agent --> Tools
+    Agent --> Approval --> Tools
+    Tools --> Sandbox
+    Tools --> Audit
     Agent --> Memory
 ```
 
@@ -93,7 +103,7 @@ graph TB
 
 ## 🦑 Features
 
-### 🔧 Eight Powerful Tentacles
+### 🔧 Eight Built-in Tentacles (+ MCP)
 
 | Tentacle | Capability             | Description                                                         |
 | :------: | :--------------------- | :----------------------------------------------------------------- |
@@ -105,12 +115,15 @@ graph TB
 |    🎨    | **Image Generation**   | Create images from text (DALL·E)                                    |
 |    🗺️    | **Task Planning**      | Maintain a live step-by-step todo checklist (streamed to the UI)    |
 |    🤝    | **Sub-agent Delegate** | Spawn focused, tool-capable sub-agents for isolated sub-tasks       |
+|    🔌    | **MCP Servers**        | Use tools from external MCP servers you configure (approval required) |
 
 ### 🧠 Agentic Engine
 
-- **Plan → act → observe → adapt** loop with parallel tool calls (swarm), self-healing retries, and result verification.
+- **Plan → act → observe → adapt** loop with parallel tool calls and an explicit final status (`completed` / `incomplete` / `cancelled` / `error`).
 - **Universal tool-calling** — native function-calling on OpenAI/Anthropic/Gemini/Ollama/local, plus a prompt-based **emulation** fallback so even small local models can use tools. Pick the behavior with **Tool Mode** (auto / native / emulated / off).
-- **Agent Activity panel** showing the live plan and a tentacle timeline, plus an in-header model switcher.
+- **Approval gate** — sensitive actions (shell, code, file delete, MCP tools) wait for your Approve/Deny in the chat.
+- **Resilient** — transient provider errors (429/5xx/network) are retried with backoff and shown in the UI; per-turn budgets for steps, tool calls and time.
+- **Agent Activity panel** showing the live plan, a tentacle timeline with durations, the last turn's summary and the audit log.
 
 ### 🧠 Multi-Provider LLM Support
 
@@ -120,34 +133,37 @@ Switch between AI providers on the fly — no restart needed:
 | :---------------- | :------------------------------------------------- | :------------------------ |
 | **OpenAI**        | GPT-4o, GPT-4o-mini, GPT-4-Turbo                   | API Key                   |
 | **Anthropic**     | Claude Sonnet 4, Claude 3.5 Haiku, Claude 3 Opus   | API Key                   |
-| **Google Gemini** | Gemini 3 Flash, Gemini 2.5 Pro/Flash               | API Key or Google Sign-In |
+| **Google Gemini** | Gemini 3 Flash, Gemini 2.5 Pro/Flash               | API Key                   |
 | **Ollama**        | Llama 3.2, Mistral, Code Llama + any local model — **now with native tool-calling** | Local (free!) |
 | **Local (OpenAI-compatible)** | LM Studio · llama.cpp · vLLM · text-generation-webui (set a `base_url`) | Local (free!) |
+| **LapakVIP Router** | One key for many upstreams — `lv/claude-sonnet-4.5`, `lv/gpt-5.4`, `lv/gemini-3.6-flash`, `lv/deepseek-3.2`, `lv/glm-5`, `lv/grok-4.5`, … | API Key (`lv-…`) |
 
 ### 🎨 Premium Dark-Ocean GUI
 
 - **Glassmorphism design** with deep-ocean dark theme + light mode
 - **Animated octopus** welcome screen with CSS tentacle animation
 - **Real-time streaming** chat with rich Markdown (tables, task lists, sanitized HTML) via `marked` + `DOMPurify`
-- **Agent Activity panel** — watch the live plan checklist and tentacle timeline as the agent works
-- **In-header model switcher** with live discovery of installed Ollama / local models
-- **Settings panel** — provider, model, tool mode, temperature, local runtimes, tentacle permissions
+- **Agent Activity panel** — live plan checklist, tentacle timeline, last-turn summary, audit log
+- **In-header model switcher** with live discovery of Ollama / local / LapakVIP models
+- **Settings panel** — provider, model, tool mode, temperature, local runtimes, tentacle permissions, MCP server status, long-term memory inspector
 - **Responsive design** optimized for desktop & mobile
-- **Google Sign-In** for seamless Gemini integration
 
 ### 💾 Persistent Memory
 
-- Conversations automatically saved to disk as JSON
-- Auto-generated conversation titles
-- Full-text searchable conversation history
-- Configurable context window (up to 50 messages)
+- Conversations automatically saved to disk as JSON (`data/conversations/`)
+- Auto-generated conversation titles, searchable by title (Ctrl+K)
+- Configurable context window (default 50 messages)
+- Long-term semantic memory (Qdrant + sentence-transformers) recalled across conversations — inspect and forget entries in **Settings → Long-term Memory**
 
-### 🛡️ Security & Sandboxing (v2.1+)
+### 🛡️ Security & Sandboxing
 
-- **Path Isolation:** All `File` and `Shell` interactions are securely jailed strictly to the `data/workspace` directory.
-- **Network Containment:** Python subprocess environments are spawned using Linux `unshare -rn` to sever network access completely and neutralize code-based data extraction.
-- **Robust Prompt Armor:** Extracted texts from DuckDuckGo queries and Web navigations are structurally isolated within XML wrappers (like `<untrusted>` or `<external_content>`), effectively stripping them of instruct-override privileges and preventing Prompt Injections.
-- **Local IP Anchoring:** To harden the backend against unauthenticated external hijacking, Octopus utilizes a strict `LocalhostRestrictionMiddleware` layer blocking all non-local connections.
+- **Localhost + session token:** the API only answers loopback clients with a loopback `Host`/`Origin`, and every `/api/*` call and WebSocket needs the private token in `data/.session_token`.
+- **Approval gate:** sensitive tool calls wait for your explicit approval (`approval_policy`).
+- **Filesystem sandbox:** on Linux with bubblewrap, shell and Python see only the OS (read-only) and the workspace — not `$HOME`, `.env` or SSH keys — with no network and cgroup limits on processes and memory. Without bubblewrap they fall back to network-only isolation.
+- **Prompt-injection armor:** web, search, file and MCP content is fenced as untrusted data (`<external_content>`, `<untrusted>`, `<mcp_result>`) and rendered inertly in the UI.
+- **Audit log:** every tool decision is recorded in `data/logs/audit.jsonl` (secrets redacted, no tool output).
+
+These are guardrails, not a hard security boundary — see [docs/security.md](docs/security.md).
 
 ---
 
@@ -161,8 +177,8 @@ Full documentation lives in [**`docs/`**](docs/README.md):
 | [Providers & Models](docs/providers-and-models.md) — cloud + local | [Code Structure](docs/code-structure.md) — file-by-file map |
 | [Configuration](docs/configuration.md) — every setting | [Agent Engine](docs/agent-engine.md) — the plan→act loop |
 | [Security](docs/security.md) — sandbox & threat model | [Tools Reference](docs/tools-reference.md) — tentacles + how to add one |
-| | [API Reference](docs/api-reference.md) — REST + WebSocket |
-| | [Development Guide](docs/development.md) — setup, testing, extending |
+| [Local Startup](docs/local-startup.md) — `start.sh`, token, troubleshooting | [API Reference](docs/api-reference.md) — REST + WebSocket |
+| [Investigations](docs/investigations.md) — offline evidence triage API | [Development Guide](docs/development.md) — setup, testing, extending |
 
 ---
 
@@ -174,7 +190,8 @@ Full documentation lives in [**`docs/`**](docs/README.md):
 | :---------- | :----------------------------------------------------------------------------- |
 | Python      | 3.10 or higher                                                                 |
 | pip         | Latest recommended                                                             |
-| API Key     | At least one (OpenAI / Anthropic / Gemini) — _or Ollama for free local models_ |
+| API Key     | At least one (OpenAI / Anthropic / Gemini / LapakVIP) — _or Ollama / a local server for free local models_ |
+| Optional    | `bubblewrap` (filesystem sandbox, Linux), systemd user session (cgroup limits), Chrome/Chromium or `playwright install chromium` (Web Browse) |
 
 ### Quick Start
 
@@ -186,11 +203,16 @@ cd Octopus-Ai
 # 2. Make the start script executable
 chmod +x start.sh
 
-# 3. Launch everything (auto-installs deps, starts backend + frontend)
+# 3. Launch (creates venv, installs deps, starts the backend which also serves the UI)
 ./start.sh
 ```
 
-Then open **http://localhost:5500** in your browser. 🎉
+Then open the link that `start.sh` prints — **http://127.0.0.1:8000/#token=…** — in your browser. 🎉
+
+> 🔐 The API requires a private **session token** (created on first start in
+> `data/.session_token`, readable only by you). The UI receives it from the
+> `#token=…` part of that link and remembers it in your browser; if it ever asks,
+> paste the contents of `data/.session_token`.
 
 ### Manual Setup
 
@@ -203,23 +225,23 @@ source venv/bin/activate
 
 # Install dependencies
 pip install -r backend/requirements.txt
+playwright install chromium   # optional, for Web Browse
 
 # Copy environment config
 cp .env.example .env
 # Edit .env and add your API key(s)
 
-# Start the backend
+# Start the backend (it also serves the UI)
 cd backend
-python3 -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload &
+python3 -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 
-# Start the frontend (in another terminal)
-cd frontend
-python3 -m http.server 5500
+# Open the UI with your session token (in another terminal)
+echo "http://127.0.0.1:8000/#token=$(cat ../data/.session_token)"
 ```
 
 ### Configure API Keys
 
-1. Open **http://localhost:5500**
+1. Open **http://127.0.0.1:8000/#token=…** (the link `start.sh` prints)
 2. Click the **⚙️ Settings** button in the sidebar
 3. Select your preferred LLM provider
 4. Enter your API key and click **Save**
@@ -268,14 +290,15 @@ The welcome screen features interactive cards that demonstrate each tentacle:
 | **Model**                | Choose the model (local/Ollama models are auto-discovered)       |
 | **Tool Mode**            | How tools are driven: auto / native / emulated / off             |
 | **Temperature**          | Control response creativity (0.0 = focused, 1.0 = creative)      |
-| **Tentacle Permissions** | Enable/disable individual tools (incl. Plan & Delegate)          |
+| **Tentacle Permissions** | Enable/disable individual tools (incl. Plan, Delegate & MCP)     |
 | **Local Runtimes**       | Ollama & OpenAI-compatible base URLs / model / key               |
 | **API Keys**             | Securely save provider API keys (stored in `.env`, not config)   |
-| **Google Sign-In**       | Authenticate with Google for Gemini access                       |
+| **MCP Servers**          | Status of external tool servers (configured in `data/config.json`) |
+| **Long-term Memory**     | Browse and forget what the agent remembers across chats          |
 
 ### WebSocket Streaming
 
-Octopus AI uses **WebSocket** connections for real-time, token-by-token streaming — no polling, no delays.
+Octopus AI uses **WebSocket** connections for real-time, token-by-token streaming — no polling, no delays. The browser sends the session token as a WebSocket subprotocol.
 
 ---
 
@@ -284,16 +307,25 @@ Octopus AI uses **WebSocket** connections for real-time, token-by-token streamin
 ```
 Octopus-Ai/
 ├── backend/
-│   ├── main.py              # FastAPI server + WebSocket endpoints
-│   ├── agent.py             # Core agent engine (plan/act/reflect + emulation)
-│   ├── llm_providers.py     # OpenAI / Anthropic / Gemini / Ollama / Local
-│   ├── config.py            # Configuration manager
+│   ├── main.py              # FastAPI server, access middleware, REST + WebSocket
+│   ├── agent.py             # Core agent engine (plan/act/observe + emulation, budgets)
+│   ├── llm_providers.py     # OpenAI / Anthropic / Gemini / Ollama / Local / LapakVIP
+│   ├── provider_retry.py    # Retry/backoff for transient provider errors
+│   ├── config.py            # Configuration manager (validated, atomic writes)
+│   ├── session_token.py     # Local API session token
+│   ├── audit_log.py         # JSONL audit log of tool calls
+│   ├── mcp_client.py        # MCP (stdio) client → tools
 │   ├── memory.py            # Conversation persistence (JSON)
 │   ├── vector_memory.py     # Long-term RAG (Qdrant + embeddings)
+│   ├── investigations.py    # Offline evidence store + triage
+│   ├── investigation_api.py # /api/investigations router
+│   ├── wait_ready.py        # Readiness probe used by start.sh
 │   ├── requirements.txt     # Python dependencies
-│   ├── tests/               # Pytest suite
+│   ├── pytest.ini
+│   ├── tests/               # Pytest suite + frontend/browser regression scripts
 │   └── tools/
-│       ├── __init__.py      # Tool registry & schema builder
+│       ├── __init__.py      # Tool registry, approval gate, audit, schemas
+│       ├── _proc.py         # Subprocess sandbox (bubblewrap/unshare, cgroups, rlimits)
 │       ├── shell_tool.py    # 🐚 Shell command execution
 │       ├── file_tool.py     # 📁 File system operations
 │       ├── web_tool.py      # 🌐 Web browse (Playwright)
@@ -305,13 +337,16 @@ Octopus-Ai/
 ├── frontend/
 │   ├── index.html           # Main application page
 │   ├── css/main.css         # Deep-ocean dark theme
-│   └── js/app.js            # Frontend logic & WebSocket client
+│   ├── js/app.js            # Frontend logic & WebSocket client (no build step)
+│   └── vendor/              # Pinned marked, DOMPurify, highlight.js (served locally)
 ├── data/                    # Created at runtime (git-ignored)
 │   ├── config.json          # User preferences (no secrets)
-│   ├── memory/              # Saved conversations
+│   ├── .session_token       # API session token (mode 0600)
+│   ├── conversations/       # Saved conversations
+│   ├── logs/audit.jsonl     # Tool audit log
 │   ├── vector_db/           # Qdrant vector store
-│   └── workspace/           # Sandboxed File/Shell jail
-├── docs/
+│   └── workspace/           # File/Shell workspace (sandbox root)
+├── docs/                    # User + developer documentation
 │   └── images/              # Documentation assets
 ├── .env.example             # Environment variable template
 ├── .gitignore               # Git ignore rules
@@ -326,29 +361,30 @@ Octopus-Ai/
 
 ## 🛠️ Development
 
-### Backend (FastAPI)
+### Backend (FastAPI, serves the UI too)
 
 ```bash
 cd backend
-python3 -m uvicorn main:app --reload --port 8000
+python3 -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-### Frontend (Static)
+### Tests
 
 ```bash
-cd frontend
-python3 -m http.server 5500
+cd backend && ../venv/bin/python -m pytest -q        # backend
+node --test tests/frontend_regressions.cjs            # frontend logic
+../venv/bin/python tests/frontend_browser.py          # real Chrome
 ```
 
 ### API Documentation
 
-Visit **http://localhost:8000/docs** for the interactive Swagger UI.
+Visit **http://127.0.0.1:8000/docs** for the interactive Swagger UI (calls need the `X-Octopus-Token` header — see [API Reference](docs/api-reference.md)).
 
 ### REST API Endpoints
 
 | Method   | Endpoint                         | Description                              |
 | :------- | :------------------------------- | :--------------------------------------- |
-| `GET`    | `/api/health`                    | Health check (version + tool count)      |
+| `GET`    | `/api/health`                    | Health check (version, tool count, sandbox status) — no token needed |
 | `GET`    | `/api/config`                    | Get configuration (keys masked)          |
 | `POST`   | `/api/config`                    | Update configuration                     |
 | `POST`   | `/api/config/apikey`             | Save an API key                          |
@@ -361,10 +397,15 @@ Visit **http://localhost:8000/docs** for the interactive Swagger UI.
 | `DELETE` | `/api/conversations/{id}`        | Delete conversation                      |
 | `GET`    | `/api/conversations/{id}/export` | Export as JSON or Markdown               |
 | `POST`   | `/api/upload`                    | Upload a file for the agent (≤10MB)      |
-| `GET`    | `/api/models/{provider}`         | List models (live for `ollama`/`local`)  |
-| `POST`   | `/api/auth/google`               | Google OAuth sign-in                      |
-| `GET`/`POST` | `/api/auth/google/status` · `/signout` | Google session status / sign-out |
+| `GET`    | `/api/models/{provider}`         | List models (live for `ollama`/`local`/`lapakvip`) |
+| `GET`    | `/api/memory`                    | Browse long-term memory                  |
+| `DELETE` | `/api/memory/{id}` · `/api/memory?conv_id=` | Forget memories               |
+| `GET`    | `/api/audit`                     | Recent tool audit-log entries            |
+| `GET`    | `/api/mcp`                       | MCP server status                        |
+| `*`      | `/api/investigations…`           | Offline investigations ([docs](docs/investigations.md)) |
 | `WS`     | `/ws/chat/{conv_id}`             | WebSocket for real-time chat + tools     |
+
+All endpoints except `/api/health` require the session token.
 
 ---
 
@@ -376,15 +417,16 @@ gantt
     dateFormat  YYYY-MM
     section Core
     Multi-LLM Providers       :done, 2025-01, 2025-02
-    Tool System (5 tentacles) :done, 2025-01, 2025-02
+    Tool System (8 tentacles) :done, 2025-01, 2025-02
     WebSocket Streaming       :done, 2025-02, 2025-03
     section Enhancements
-    Plugin System             :active, 2025-03, 2025-05
-    RAG / Document Chat       :2025-04, 2025-06
+    MCP Tool Servers          :done, 2026-12, 2026-12
+    Long-term Memory (RAG)    :done, 2025-04, 2025-06
     Voice Input/Output        :2025-05, 2025-07
     section Infrastructure
     Docker Support            :2025-03, 2025-04
-    Auth & Multi-User         :2025-05, 2025-07
+    Local Session Token       :done, 2026-12, 2026-12
+    Multi-User Auth           :2025-05, 2025-07
     Cloud Deployment          :2025-06, 2025-08
 ```
 

@@ -1,6 +1,8 @@
 import pytest
 from tools.web_tool import WebTool
 
+pytestmark = pytest.mark.network
+
 @pytest.fixture
 def web_tool():
     return WebTool()

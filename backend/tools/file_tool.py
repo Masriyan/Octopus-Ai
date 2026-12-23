@@ -4,8 +4,38 @@ Read, write, list, and search files.
 """
 import os
 import glob
+import shutil
+import tempfile
 from pathlib import Path
 from tools import BaseTool
+
+_READ_OPS = {"read", "read_lines", "list", "search", "info"}
+
+
+def _atomic_write(path: str, content: str) -> str | None:
+    """Write via temp file + os.replace; keep one backup of an existing file.
+
+    Returns the backup path when a previous version was preserved."""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    backup = None
+    if os.path.isfile(path):
+        backup = path + ".octopus-bak"
+        shutil.copy2(path, backup)
+    fd, tmp = tempfile.mkstemp(prefix=".octopus-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        # mkstemp creates 0600; keep the original file's mode (or a normal 0644).
+        os.chmod(tmp, os.stat(backup).st_mode & 0o7777 if backup else 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return backup
 
 
 class FileTool(BaseTool):
@@ -46,6 +76,14 @@ class FileTool(BaseTool):
         },
         "required": ["operation", "path"]
     }
+
+    def risk(self, arguments: dict) -> str:
+        op = arguments.get("operation")
+        if op in _READ_OPS:
+            return "read"
+        if op == "delete":
+            return "destructive"
+        return "reversible"  # write/edit keep a .octopus-bak backup; mkdir
 
     async def execute(self, operation: str, path: str, content: str = None, pattern: str = None,
                       replace_text: str = None, start_line: int = None, end_line: int = None, **kwargs) -> dict:
@@ -138,14 +176,15 @@ class FileTool(BaseTool):
              return {"status": "error", "error": f"Error reading lines: {e}"}
 
     def _write(self, path: str, content: str) -> dict:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
-        return {
+        backup = _atomic_write(path, content)
+        result = {
             "status": "success",
             "message": f"Written {len(content)} chars to {path}",
             "path": path
         }
+        if backup:
+            result["backup"] = backup
+        return result
         
     def _edit(self, path: str, replace_text: str, content: str) -> dict:
         if not os.path.exists(path):
@@ -160,14 +199,13 @@ class FileTool(BaseTool):
                  
             # Do surgical replace (only first occurrence to be safe, or just standard replace)
             new_content = file_content.replace(replace_text, content, 1)
-            
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(new_content)
-                
+            backup = _atomic_write(path, new_content)
+
             return {
                 "status": "success",
                 "message": f"Successfully edited file: {path}",
-                "path": path
+                "path": path,
+                "backup": backup,
             }
         except UnicodeDecodeError:
             return {"status": "error", "error": "Binary file, cannot edit as text"}
@@ -193,13 +231,26 @@ class FileTool(BaseTool):
         return {"status": "success", "path": path, "entries": entries[:100]}
 
     def _search(self, path: str, pattern: str) -> dict:
+        from config import get_workspace_dir
+        # The pattern is model-controlled: it must not climb out of the jail.
+        if os.path.isabs(pattern) or pattern.startswith("~") or ".." in Path(pattern).parts:
+            return {"status": "error", "error": "Search pattern must be relative and must not contain '..'"}
+        workspace = get_workspace_dir()
         results = []
+        seen = set()
         search_path = os.path.join(path, "**", pattern)
-        for match in glob.glob(search_path, recursive=True)[:50]:
+        for match in glob.iglob(search_path, recursive=True):
+            resolved = Path(match).resolve()
+            # "**/" + a pattern that itself starts with "**/" yields each hit twice.
+            if resolved in seen or not resolved.is_relative_to(workspace):
+                continue
+            seen.add(resolved)
             results.append({
                 "path": match,
                 "type": "directory" if os.path.isdir(match) else "file"
             })
+            if len(results) >= 50:
+                break
         return {"status": "success", "matches": results, "count": len(results)}
 
     def _info(self, path: str) -> dict:

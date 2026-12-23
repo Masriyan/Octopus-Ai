@@ -27,16 +27,27 @@ class SearchTool(BaseTool):
         try:
             from duckduckgo_search import DDGS
 
-            max_results = min(max_results, 10)
+            import asyncio
+
+            max_results = min(max(max_results, 1), 10)
+
+            def _search():
+                # DDGS is synchronous network I/O: run it off the event loop.
+                with DDGS() as ddgs:
+                    return list(ddgs.text(query, max_results=max_results))
 
             results = []
-            with DDGS() as ddgs:
-                for r in ddgs.text(query, max_results=max_results):
-                    results.append({
-                        "title": f"<untrusted>{r.get('title', '')}</untrusted>",
-                        "url": r.get("href", ""),
-                        "snippet": f"<untrusted>{r.get('body', '')}</untrusted>"
-                    })
+            seen = set()
+            for r in await asyncio.to_thread(_search):
+                href = r.get("href", "")
+                if href in seen:  # duplicate suppression
+                    continue
+                seen.add(href)
+                results.append({
+                    "title": f"<untrusted>{r.get('title', '')}</untrusted>",
+                    "url": href,
+                    "snippet": f"<untrusted>{r.get('body', '')}</untrusted>"
+                })
 
             return {
                 "status": "success",

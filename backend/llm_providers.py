@@ -32,16 +32,36 @@ class BaseLLMProvider(ABC):
 
 class OpenAIProvider(BaseLLMProvider):
     def __init__(self, api_key: str, base_url: str = None):
+        from urllib.parse import urlparse
+        api_key = (api_key or "").strip()
+        if not base_url or urlparse(base_url).hostname == "api.openai.com":
+            if not api_key:
+                raise ValueError("OpenAI API key missing. Configure Settings > OpenAI or OPENAI_API_KEY.")
+            if api_key.startswith("lv-"):
+                raise ValueError("LapakVIP keys cannot be used with OpenAI. Select LapakVIP and set LAPAKVIP_API_KEY, or configure a genuine OpenAI key. Check the launching shell environment, which overrides .env.")
         from openai import AsyncOpenAI
         kwargs = {"api_key": api_key or "not-needed"}
-        if base_url:
-            kwargs["base_url"] = base_url
-        self.client = AsyncOpenAI(**kwargs)
+        kwargs["base_url"] = base_url or "https://api.openai.com/v1"
+        # Retries are done once, by the agent (provider_retry): SDK retries would
+        # multiply them (3x3 requests per error) and hide them from the UI.
+        self.client = AsyncOpenAI(max_retries=0, **kwargs)
+
+    @staticmethod
+    def _wire_messages(messages: list) -> list:
+        """Drop internal-only fields (provider_meta) that strict OpenAI-style
+        APIs reject as unknown properties."""
+        out = []
+        for m in messages:
+            if m.get("tool_calls"):
+                m = {**m, "tool_calls": [{k: v for k, v in tc.items() if k != "provider_meta"}
+                                         for tc in m["tool_calls"]]}
+            out.append(m)
+        return out
 
     async def chat_stream(self, messages, tools=None, model="gpt-4o-mini", temperature=0.7):
         kwargs = {
             "model": model,
-            "messages": messages,
+            "messages": self._wire_messages(messages),
             "temperature": temperature,
             "stream": True,
         }
@@ -80,29 +100,38 @@ class OpenAIProvider(BaseLLMProvider):
                         if tc.function.arguments:
                             tool_calls_acc[idx]["arguments"] += tc.function.arguments
 
-            # Check finish reason
+            # Some OpenAI-compatible servers (vLLM, LM Studio, routers) finish a
+            # tool-calling turn with finish_reason "stop": emit whatever calls
+            # were streamed, whatever the finish reason says.
             if chunk.choices[0].finish_reason:
-                if chunk.choices[0].finish_reason == "tool_calls" and tool_calls_acc:
-                    parsed_calls = []
-                    for idx in sorted(tool_calls_acc.keys()):
-                        tc = tool_calls_acc[idx]
-                        try:
-                            args = json.loads(tc["arguments"])
-                        except json.JSONDecodeError:
-                            args = {}
-                        parsed_calls.append({
-                            "id": tc["id"],
-                            "name": tc["name"],
-                            "arguments": args
-                        })
-                    yield {"type": "tool_calls", "tool_calls": parsed_calls, "done": False}
-
+                if tool_calls_acc:
+                    yield {"type": "tool_calls", "tool_calls": self._parse_calls(tool_calls_acc), "done": False}
+                    tool_calls_acc = {}
                 yield {"type": "done", "content": "", "done": True}
+                return
+
+        if tool_calls_acc:  # stream ended without any finish_reason
+            yield {"type": "tool_calls", "tool_calls": self._parse_calls(tool_calls_acc), "done": False}
+        yield {"type": "done", "content": "", "done": True}
+
+    @staticmethod
+    def _parse_calls(acc: dict) -> list:
+        parsed = []
+        for idx in sorted(acc):
+            tc = acc[idx]
+            try:
+                args = json.loads(tc["arguments"]) if tc["arguments"] else {}
+            except json.JSONDecodeError:
+                # Surface the malformed JSON instead of silently calling with {}.
+                args = {"_invalid_json_arguments": tc["arguments"][:500]}
+            parsed.append({"id": tc["id"] or f"call_{idx}_{tc['name']}",
+                           "name": tc["name"], "arguments": args})
+        return parsed
 
     async def chat(self, messages, tools=None, model="gpt-4o-mini", temperature=0.7):
         kwargs = {
             "model": model,
-            "messages": messages,
+            "messages": self._wire_messages(messages),
             "temperature": temperature,
         }
         if tools:
@@ -133,7 +162,7 @@ class OpenAIProvider(BaseLLMProvider):
 class AnthropicProvider(BaseLLMProvider):
     def __init__(self, api_key: str):
         from anthropic import AsyncAnthropic
-        self.client = AsyncAnthropic(api_key=api_key)
+        self.client = AsyncAnthropic(api_key=api_key, max_retries=0)  # see provider_retry
 
     def _convert_tools_to_anthropic(self, tools: list) -> list:
         """Convert OpenAI tool format to Anthropic format."""
@@ -359,6 +388,13 @@ class OllamaProvider(BaseLLMProvider):
         collected_calls = []
         async with httpx.AsyncClient(timeout=300) as client:
             async with client.stream("POST", f"{self.base_url}/api/chat", json=payload) as response:
+                if response.status_code >= 400:
+                    body = (await response.aread()).decode("utf-8", errors="replace")
+                    try:
+                        detail = json.loads(body).get("error", body)
+                    except (json.JSONDecodeError, AttributeError):
+                        detail = body
+                    raise RuntimeError(f"Ollama error {response.status_code}: {str(detail)[:300]}")
                 async for line in response.aiter_lines():
                     if not line:
                         continue
@@ -366,6 +402,8 @@ class OllamaProvider(BaseLLMProvider):
                         data = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if data.get("error"):
+                        raise RuntimeError(f"Ollama error: {str(data['error'])[:300]}")
 
                     message = data.get("message", {})
                     if message.get("content"):
@@ -405,6 +443,8 @@ class OllamaProvider(BaseLLMProvider):
         async with httpx.AsyncClient(timeout=300) as client:
             response = await client.post(f"{self.base_url}/api/chat", json=payload)
             data = response.json()
+        if response.status_code >= 400 or data.get("error"):
+            raise RuntimeError(f"Ollama error {response.status_code}: {str(data.get('error', ''))[:300]}")
 
         message = data.get("message", {})
         result = {"type": "text", "content": message.get("content", ""), "tool_calls": []}
@@ -455,60 +495,72 @@ class LocalOpenAIProvider(OpenAIProvider):
             return []
 
 
-class GeminiProvider(BaseLLMProvider):
-    """Google Gemini API provider. Supports API key or OAuth access token."""
+class LapakVIPProvider(OpenAIProvider):
+    """LapakVIP Router — an OpenAI-compatible aggregator that fronts many
+    upstream models (Anthropic, OpenAI, Google, DeepSeek, ...) behind a single
+    key. Model ids are namespaced, e.g. "lv/claude-sonnet-4.5".
 
-    def __init__(self, api_key: str = None, access_token: str = None):
+    Only the OpenAI-compatible surface is used, so native tool calling works
+    for upstream models that support it. Tool support varies per upstream
+    model; if a model ignores tools, switch tool_mode to "emulated".
+    """
+
+    DEFAULT_BASE_URL = "https://router.lapakvip.com/api/v1"
+    DEFAULT_MODEL = "lv/claude-sonnet-4.5"
+
+    supports_native_tools = True
+
+    def __init__(self, api_key: str, base_url: str = None):
+        if not api_key:
+            raise ValueError("LapakVIP API key not configured. Set it in Settings.")
+        super().__init__(api_key=api_key, base_url=base_url or self.DEFAULT_BASE_URL)
+
+    async def list_models(self) -> list:
+        """Live model list from the router; empty on failure so callers can
+        fall back to a static list instead of showing a hard error.
+
+        The router lists **bare** ids ("deepseek-3.2") but accepts and documents
+        the namespaced form ("lv/deepseek-3.2"). Both work on the wire, so we
+        normalize to the documented shape — otherwise a saved model id would
+        stop matching the list and the UI would silently select another model.
+        """
+        try:
+            models = await self.client.models.list()
+        except Exception:
+            return []
+        return sorted(
+            m.id if m.id.startswith("lv/") else f"lv/{m.id}"
+            for m in models.data
+        )
+
+
+class GeminiProvider(BaseLLMProvider):
+    """Google Gemini API provider. Authenticates with an API key."""
+
+    def __init__(self, api_key: str = None):
         from google import genai
 
-        if access_token:
-            # Use OAuth access token
-            from google.oauth2.credentials import Credentials
-            credentials = Credentials(token=access_token)
-            self.client = genai.Client(credentials=credentials)
-        elif api_key:
-            self.client = genai.Client(api_key=api_key)
-        else:
-            raise ValueError("Either api_key or access_token must be provided")
+        if not api_key:
+            raise ValueError("api_key must be provided")
+        self.client = genai.Client(api_key=api_key)
 
     def _convert_tools_to_gemini(self, tools: list) -> list:
-        """Convert OpenAI tool format to Gemini function declarations."""
+        """Convert OpenAI tool format to Gemini function declarations.
+
+        The JSON Schema is passed through as-is (``parameters_json_schema``) so
+        nested ``items``, ``enum`` and object properties survive; the old
+        hand-rolled flattening dropped them (arrays without ``items`` are
+        rejected by the API, enums silently disappeared)."""
         from google.genai import types
 
         declarations = []
         for tool in tools:
             func = tool.get("function", tool)
-            params = func.get("parameters", {})
-
-            # Convert JSON Schema properties to Gemini schema format
-            gemini_props = {}
-            required_fields = params.get("required", [])
-
-            for prop_name, prop_def in params.get("properties", {}).items():
-                prop_type = prop_def.get("type", "string").upper()
-                type_map = {
-                    "STRING": "STRING",
-                    "INTEGER": "INTEGER",
-                    "NUMBER": "NUMBER",
-                    "BOOLEAN": "BOOLEAN",
-                    "ARRAY": "ARRAY",
-                    "OBJECT": "OBJECT",
-                }
-                gemini_props[prop_name] = types.Schema(
-                    type=type_map.get(prop_type, "STRING"),
-                    description=prop_def.get("description", ""),
-                )
-
             declarations.append(types.FunctionDeclaration(
                 name=func["name"],
                 description=func.get("description", ""),
-                parameters=types.Schema(
-                    type="OBJECT",
-                    properties=gemini_props,
-                    required=required_fields,
-                ),
+                parameters_json_schema=func.get("parameters") or {"type": "object", "properties": {}},
             ))
-
         return [types.Tool(function_declarations=declarations)]
 
     def _convert_messages_to_gemini(self, messages: list) -> tuple:
@@ -570,7 +622,14 @@ class GeminiProvider(BaseLLMProvider):
                         args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                     except (json.JSONDecodeError, TypeError):
                         args = {}
-                    parts.append(types.Part.from_function_call(name=fn.get("name", ""), args=args or {}))
+                    part = types.Part.from_function_call(name=fn.get("name", ""), args=args or {})
+                    # Gemini 3 requires the thought signature of each function
+                    # call to be sent back within the turn (base64 round-trip).
+                    sig = (tc.get("provider_meta") or {}).get("gemini_thought_signature")
+                    if sig:
+                        import base64
+                        part.thought_signature = base64.b64decode(sig)
+                    parts.append(part)
                 if parts:
                     contents.append(types.Content(role="model", parts=parts))
 
@@ -592,41 +651,43 @@ class GeminiProvider(BaseLLMProvider):
         if tools:
             config.tools = self._convert_tools_to_gemini(tools)
 
-        try:
-            response_stream = self.client.models.generate_content_stream(
-                model=model,
-                contents=contents,
-                config=config,
-            )
+        # Async client: the sync SDK iterator blocked the whole event loop
+        # (every WebSocket) for the duration of the stream. Errors propagate
+        # to the agent, which reports them as errors, not as model text.
+        stream = await self.client.aio.models.generate_content_stream(
+            model=model, contents=contents, config=config,
+        )
+        n_calls = 0
+        async for chunk in stream:
+            if not chunk.candidates:
+                continue
+            candidate = chunk.candidates[0]
+            if not candidate.content or not candidate.content.parts:
+                continue
+            for part in candidate.content.parts:
+                if part.text and not getattr(part, "thought", False):
+                    yield {"type": "text", "content": part.text, "done": False}
+                elif part.function_call:
+                    yield {"type": "tool_calls",
+                           "tool_calls": [self._function_call(part, n_calls)], "done": False}
+                    n_calls += 1
 
-            for chunk in response_stream:
-                if not chunk.candidates:
-                    continue
+        yield {"type": "done", "content": "", "done": True}
 
-                candidate = chunk.candidates[0]
-                if not candidate.content or not candidate.content.parts:
-                    continue
-
-                for part in candidate.content.parts:
-                    if part.text:
-                        yield {"type": "text", "content": part.text, "done": False}
-                    elif part.function_call:
-                        fc = part.function_call
-                        yield {
-                            "type": "tool_calls",
-                            "tool_calls": [{
-                                "id": f"call_{fc.name}",
-                                "name": fc.name,
-                                "arguments": dict(fc.args) if fc.args else {}
-                            }],
-                            "done": False
-                        }
-
-            yield {"type": "done", "content": "", "done": True}
-
-        except Exception as e:
-            yield {"type": "text", "content": f"\n\n⚠️ Gemini Error: {str(e)}", "done": False}
-            yield {"type": "done", "content": "", "done": True}
+    @staticmethod
+    def _function_call(part, index: int) -> dict:
+        fc = part.function_call
+        call = {
+            # Unique per turn: the same tool may be called several times.
+            "id": fc.id or f"call_{index}_{fc.name}",
+            "name": fc.name,
+            "arguments": dict(fc.args) if fc.args else {},
+        }
+        sig = getattr(part, "thought_signature", None)
+        if sig:
+            import base64
+            call["provider_meta"] = {"gemini_thought_signature": base64.b64encode(sig).decode()}
+        return call
 
     async def chat(self, messages, tools=None, model="gemini-3-flash-preview", temperature=0.7):
         from google.genai import types
@@ -642,7 +703,7 @@ class GeminiProvider(BaseLLMProvider):
         if tools:
             config.tools = self._convert_tools_to_gemini(tools)
 
-        response = self.client.models.generate_content(
+        response = await self.client.aio.models.generate_content(
             model=model,
             contents=contents,
             config=config,
@@ -650,20 +711,44 @@ class GeminiProvider(BaseLLMProvider):
 
         result = {"type": "text", "content": "", "tool_calls": []}
 
-        if response.candidates:
-            for part in response.candidates[0].content.parts:
-                if part.text:
+        if response.candidates and response.candidates[0].content:
+            for part in response.candidates[0].content.parts or []:
+                if part.text and not getattr(part, "thought", False):
                     result["content"] += part.text
                 elif part.function_call:
-                    fc = part.function_call
-                    result["tool_calls"].append({
-                        "id": f"call_{fc.name}",
-                        "name": fc.name,
-                        "arguments": dict(fc.args) if fc.args else {}
-                    })
+                    result["tool_calls"].append(self._function_call(part, len(result["tool_calls"])))
                     result["type"] = "tool_calls"
 
         return result
+
+
+# Fallback hints only, shown when live discovery is unavailable (no key or
+# offline). They go stale; discover_models() is the source of truth.
+STATIC_MODELS = {
+    "openai": ["gpt-4o", "gpt-4o-mini"],
+    "anthropic": ["claude-sonnet-4-20250514", "claude-3-5-haiku-20241022"],
+    "gemini": ["gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-pro"],
+}
+
+_NON_CHAT = ("embedding", "whisper", "tts", "dall-e", "moderation", "transcribe",
+             "image", "realtime", "audio", "search", "davinci", "babbage")
+
+
+async def discover_models(provider: BaseLLMProvider) -> list:
+    """Ask the provider which models this key can use (chat-capable only)."""
+    if isinstance(provider, GeminiProvider):
+        names = []
+        async for m in await provider.client.aio.models.list():
+            actions = getattr(m, "supported_actions", None) or []
+            if "generateContent" in actions:
+                names.append(m.name.removeprefix("models/"))
+        return sorted(names)
+    if isinstance(provider, AnthropicProvider):
+        return [m.id async for m in provider.client.models.list(limit=100)]
+    if isinstance(provider, OpenAIProvider):
+        page = await provider.client.models.list()
+        return sorted(m.id for m in page.data if not any(t in m.id for t in _NON_CHAT))
+    return []
 
 
 def get_provider(provider_name: str, config: dict) -> BaseLLMProvider:
@@ -679,14 +764,9 @@ def get_provider(provider_name: str, config: dict) -> BaseLLMProvider:
             raise ValueError("Anthropic API key not configured. Set it in Settings.")
         return AnthropicProvider(api_key)
     elif provider_name == "gemini":
-        # Check for OAuth access token first (from Google Sign-In)
-        oauth = config.get("google_oauth", {})
-        if oauth.get("authenticated") and oauth.get("access_token"):
-            return GeminiProvider(access_token=oauth["access_token"])
-        # Fall back to API key
         api_key = config.get("api_keys", {}).get("gemini", "")
         if not api_key:
-            raise ValueError("Gemini not configured. Sign in with Google or add an API key in Settings.")
+            raise ValueError("Gemini API key not configured. Set it in Settings.")
         return GeminiProvider(api_key=api_key)
     elif provider_name == "ollama":
         base_url = config.get("ollama_base_url", "http://localhost:11434")
@@ -695,5 +775,11 @@ def get_provider(provider_name: str, config: dict) -> BaseLLMProvider:
         base_url = config.get("local_openai_base_url", "http://localhost:1234/v1")
         api_key = config.get("local_openai_api_key", "") or "not-needed"
         return LocalOpenAIProvider(base_url=base_url, api_key=api_key)
+    elif provider_name == "lapakvip":
+        api_key = config.get("api_keys", {}).get("lapakvip", "")
+        if not api_key:
+            raise ValueError("LapakVIP API key not configured. Set it in Settings.")
+        base_url = config.get("lapakvip_base_url") or LapakVIPProvider.DEFAULT_BASE_URL
+        return LapakVIPProvider(api_key=api_key, base_url=base_url)
     else:
         raise ValueError(f"Unknown provider: {provider_name}")

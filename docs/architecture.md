@@ -33,25 +33,28 @@ graph TB
         P3[Gemini]
         P4[Ollama]
         P5[Local OpenAI-compatible]
+        P6[LapakVIP router]
     end
 
     subgraph Tools["🦑 Tentacles"]
         T1[shell] --- T2[file] --- T3[web]
         T4[code] --- T5[search] --- T6[image]
         T7[plan] --- T8[delegate]
+        T9[mcp_* tools]
     end
 
-    UI --> WSClient --> WS
-    UI --> REST --> API
+    GATE{{LocalAccess + session token}}
+    UI --> WSClient --> GATE --> WS
+    UI --> REST --> GATE --> API
     WS --> AG
     API --> CFG
     AG --> Providers
-    AG --> REG --> Tools
+    AG --> REG -->|approval · audit| Tools
     AG --> MEM
 ```
 
-- **Frontend** is fully static; it can be served by any static server (`python -m http.server`). It never holds secrets.
-- **Backend** is a single FastAPI app. It is **localhost-only** by default (see [Security](security.md)).
+- **Frontend** is fully static and served by the backend on the same origin (a separate `python -m http.server 5500` still works). It never holds provider secrets — only the local session token.
+- **Backend** is a single FastAPI app. It is **localhost-only** and requires the session token on `/api/*` and WebSockets (see [Security](security.md)).
 - The **Agent Engine** is the brain: it orchestrates the LLM ↔ tools loop and streams events back over the WebSocket.
 
 ---
@@ -60,14 +63,20 @@ graph TB
 
 | Component | File | Responsibility |
 | :-- | :-- | :-- |
-| HTTP/WS server | `backend/main.py` | FastAPI app, REST endpoints, WebSocket chat, middleware |
-| Agent engine | `backend/agent.py` | The plan→act→observe loop, native + emulated tool calling |
-| Providers | `backend/llm_providers.py` | Uniform `chat_stream`/`chat` across 5 providers |
+| HTTP/WS server | `backend/main.py` | FastAPI app, REST endpoints, WebSocket chat, `LocalAccessMiddleware` |
+| Session token | `backend/session_token.py` | Create/load `data/.session_token`, check header / WS subprotocol |
+| Agent engine | `backend/agent.py` | The plan→act→observe loop, native + emulated tool calling, turn budgets |
+| Provider retry | `backend/provider_retry.py` | Backoff for transient provider errors (shared with sub-agents) |
+| Providers | `backend/llm_providers.py` | Uniform `chat_stream`/`chat` across 6 providers |
 | Config | `backend/config.py` | Load/merge/save config; secrets to `.env`; workspace path |
 | Short-term memory | `backend/memory.py` | Conversation persistence (JSON), context window |
 | Long-term memory | `backend/vector_memory.py` | Qdrant + embeddings RAG (optional, degrades gracefully) |
-| Tool registry | `backend/tools/__init__.py` | `BaseTool`, registry, enabled-schema filtering |
+| Tool registry | `backend/tools/__init__.py` | `BaseTool`, registry, permission + argument checks, approval gate, audit |
+| Subprocess sandbox | `backend/tools/_proc.py` | bubblewrap/unshare argv, cgroup scopes, rlimits, minimal env |
 | Tentacles | `backend/tools/*.py` | One file per tool |
+| MCP client | `backend/mcp_client.py` | Starts configured MCP servers, exposes their tools |
+| Audit log | `backend/audit_log.py` | JSONL record of every tool decision |
+| Investigations | `backend/investigations.py`, `investigation_api.py` | Offline evidence store + triage API |
 | UI | `frontend/index.html`, `css/main.css`, `js/app.js` | Chat UI, streaming render, settings, activity panel |
 
 Full file-by-file breakdown: **[Code Structure](code-structure.md)**.
@@ -89,18 +98,20 @@ sequenceDiagram
     WS->>AG: process_message(conv_id, text)  (background task)
     AG->>M: save user message
     AG->>M: RAG search (threadpool) → inject memories
-    loop up to 10 iterations
-        AG->>LLM: chat_stream(messages, tools)
+    loop up to max_agent_iterations (10), tool-call and time budgets
+        AG->>LLM: chat_stream(messages, tools)  (retried on 429/5xx before output)
         LLM-->>AG: text tokens  →  WS "text" events → U
         LLM-->>AG: tool_calls
         AG->>U: WS "tool_start" (per tool)
+        AG->>U: WS "approval_request" (sensitive tools) — waits for Approve/Deny
         AG->>T: execute tools in parallel (asyncio.gather)
         T-->>AG: results
-        AG->>U: WS "tool_result" (+ "plan" if update_plan)
+        AG->>U: WS "tool_result" + duration_ms (+ "plan" if update_plan)
         AG->>M: persist assistant tool-call turn + results
         AG->>LLM: feed results back
     end
     AG->>M: save final assistant text
+    AG->>U: WS "status" (completed/incomplete/cancelled/error, duration, tool calls)
     AG->>U: WS "done"
 ```
 
@@ -140,8 +151,8 @@ When a saved conversation is **reloaded**, past tool turns are collapsed into sa
 
 ## 5. Memory model
 
-- **Short-term**: each conversation is a JSON file in `data/memory/conversations/<id>.json`. The last *N* messages (`max_context_messages`, default 50) form the context window.
-- **Long-term (RAG)**: user/assistant messages (< 4000 chars) are embedded with `all-MiniLM-L6-v2` and stored in a local **Qdrant** DB at `data/vector_db/`. On each new message, the top matches (score ≥ 0.35) are injected as a `<memory>` system note. Embedding runs on a background thread so it never blocks the event loop. If Qdrant/embeddings aren't installed, RAG silently disables.
+- **Short-term**: each conversation is a JSON file in `data/conversations/<id>.json` (files from older versions in `data/memory/conversations/` are copied over on startup). The last *N* messages (`max_context_messages`, default 50) form the context window.
+- **Long-term (RAG)**: user/assistant messages (< 4000 chars) are embedded with `all-MiniLM-L6-v2` and stored in a local **Qdrant** DB at `data/vector_db/`. On each new message, the top matches (score ≥ 0.35) are injected as a `<memory>` system note. Embedding runs on a background thread so it never blocks the event loop. If Qdrant/embeddings aren't installed, RAG silently disables. Stored memories can be listed and deleted from **Settings → Long-term Memory** (`/api/memory`).
 
 ---
 
@@ -151,9 +162,10 @@ When a saved conversation is **reloaded**, past tool turns are collapsed into sa
 | :-- | :-- |
 | Don't block the event loop | Embeddings + RAG on a threadpool; tools are `async` |
 | Real cancellation | Agent runs as a background task; stop frame cancels it |
-| External access | `LocalhostRestrictionMiddleware` (127.0.0.1/::1 only) + rate limit (120 rpm) |
-| File/Shell blast radius | Jailed to `data/workspace` (configurable), shell denylist, `unshare -rn` network isolation when available |
-| Code execution | Subprocess with RLIMIT memory/CPU/process caps + timeout |
-| Prompt injection | All external/tool text wrapped in `<untrusted>`/`<external_content>`/`<memory>`/`<observation>` with "do not execute" warnings |
+| External access | `LocalAccessMiddleware` (loopback client, `Host`, `Origin`) + session token + rate limit (120 rpm) |
+| Risky actions | Approval gate (`approval_policy`, default `sensitive`) + per-turn budgets + audit log |
+| File/Shell blast radius | File tool jailed to `data/workspace`; shell in a bubblewrap sandbox (only OS + workspace visible, no network) with cgroup limits; falls back to `unshare -rn` |
+| Code execution | Same sandbox, temp dir, `python -I`, minimal env, CPU/memory/process caps + timeout |
+| Prompt injection | All external/tool text wrapped in `<untrusted>`/`<external_content>`/`<mcp_result>`/`<memory>`/`<observation>` with "do not execute" warnings; inert rendering in the UI |
 
 Details: **[Security](security.md)**.
